@@ -16,7 +16,11 @@ if view.startswith("BranchPulse"):
     .block-container, [data-testid="stMainBlockContainer"]{padding:2.6rem 0 0 0 !important; max-width:100% !important}
     iframe{height:calc(100vh - 2.6rem) !important; width:100% !important; border:0}
     </style>""", unsafe_allow_html=True)
-    components.html(Path(__file__).with_name("BranchPulse.html").read_text(encoding="utf-8"), height=900, scrolling=True)
+    fit = """<script>
+    function fit(){try{var f=window.frameElement; f.style.height=(window.parent.innerHeight-8)+'px'; f.style.width='100%';}catch(e){}}
+    fit(); try{window.parent.addEventListener('resize',fit)}catch(e){} setTimeout(fit,300); setTimeout(fit,1200);
+    </script>"""
+    components.html(Path(__file__).with_name("BranchPulse.html").read_text(encoding="utf-8") + fit, height=900, scrolling=True)
     st.stop()
 DESKS = ["Cash", "Service", "Loan"]
 LIMIT = 10   # an hour is a bottleneck if average wait is above this many minutes
