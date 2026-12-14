@@ -84,14 +84,27 @@ def ask(context, history):
     body = {"system_instruction": {"parts": [{"text": SYSTEM + "\n\nBRANCH DATA:\n" + context}]},
             "contents": [{"role": "user" if m["role"] == "user" else "model", "parts": [{"text": m["content"]}]} for m in msgs],
             "generationConfig": {"maxOutputTokens": 600, "temperature": 0.4}}
-    model = _secret("GEMINI_MODEL") or MODEL
-    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                      headers={"x-goog-api-key": key, "Content-Type": "application/json"}, json=body, timeout=40)
-    if r.status_code == 429:
-        return "Mani is resting: the free Gemini limit was reached. Please try again in a minute."
-    r.raise_for_status()
-    parts = r.json()["candidates"][0]["content"]["parts"]
-    return "".join(p.get("text", "") for p in parts)
+    models = [m for m in [_secret("GEMINI_MODEL"), MODEL, "gemini-flash-latest", "gemini-2.0-flash"] if m]
+    err = ""
+    for model in dict.fromkeys(models):
+        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                          headers={"x-goog-api-key": key, "Content-Type": "application/json"}, json=body, timeout=40)
+        if r.status_code == 200:
+            try:
+                parts = r.json()["candidates"][0]["content"]["parts"]
+                return "".join(p.get("text", "") for p in parts) or "Mani had no answer for that. Try rephrasing."
+            except (KeyError, IndexError):
+                return "Gemini blocked or returned nothing for that question. Try rephrasing."
+        if r.status_code == 429:
+            return "Mani is resting: the free Gemini limit was reached. Please try again in a minute."
+        try:
+            msg = r.json()["error"]["message"]
+        except Exception:
+            msg = r.text[:200]
+        err = f"Google said ({r.status_code}): {msg}"
+        if r.status_code not in (400, 404):
+            break                      # key or permission problem: other models will not help
+    return err
 
 
 def render(visits, roster):
