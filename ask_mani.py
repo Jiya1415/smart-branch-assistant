@@ -2,6 +2,7 @@
 The numbers come from Mani AI (our neural network). The LLM only explains them in plain language.
 Uses Google Gemini (free tier). API key: put GEMINI_API_KEY in Streamlit secrets (never in GitHub)."""
 import os
+import re
 from datetime import date, timedelta
 from pathlib import Path
 import pandas as pd
@@ -9,7 +10,7 @@ import requests
 import streamlit as st
 from ai_model import Forecaster
 
-MODEL = "gemini-2.5-flash"      # can be changed with a GEMINI_MODEL secret
+MODEL = "gemini-2.5-flash"      # last-resort default; the app normally finds the newest Flash model itself
 DESKS = ["Cash", "Service", "Loan"]
 
 SYSTEM = ("You are Mani, a friendly assistant for a bank branch manager. Answer ONLY from the BRANCH DATA below. "
@@ -74,6 +75,24 @@ def _key():
     return _secret("GEMINI_API_KEY")
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def _available_models(key):
+    """Ask Google which models this key can use, newest Flash first (model names change often)."""
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
+                         headers={"x-goog-api-key": key}, timeout=15)
+        names = []
+        for m in r.json().get("models", []):
+            n = m["name"].split("/")[-1]
+            if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in n and \
+               not any(b in n for b in ("image", "tts", "live", "audio", "embed", "exp", "thinking", "robotics", "computer")):
+                names.append(n)
+        ver = lambda n: float((re.search(r"gemini-(\d+(?:\.\d+)?)", n) or [0, 0])[1])
+        return sorted(names, key=lambda n: (-ver(n), "lite" in n, "preview" in n, n))[:4]
+    except Exception:
+        return []
+
+
 def ask(context, history):
     key = _key()
     if not key:
@@ -84,7 +103,7 @@ def ask(context, history):
     body = {"system_instruction": {"parts": [{"text": SYSTEM + "\n\nBRANCH DATA:\n" + context}]},
             "contents": [{"role": "user" if m["role"] == "user" else "model", "parts": [{"text": m["content"]}]} for m in msgs],
             "generationConfig": {"maxOutputTokens": 600, "temperature": 0.4}}
-    models = [m for m in [_secret("GEMINI_MODEL"), MODEL, "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-2.0-flash"] if m]
+    models = [m for m in [_secret("GEMINI_MODEL")] + _available_models(key) + [MODEL, "gemini-flash-latest"] if m]
     err = ""
     for model in dict.fromkeys(models):
         b = {**body, "generationConfig": dict(body["generationConfig"])}
