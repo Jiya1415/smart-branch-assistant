@@ -84,11 +84,18 @@ def ask(context, history):
     body = {"system_instruction": {"parts": [{"text": SYSTEM + "\n\nBRANCH DATA:\n" + context}]},
             "contents": [{"role": "user" if m["role"] == "user" else "model", "parts": [{"text": m["content"]}]} for m in msgs],
             "generationConfig": {"maxOutputTokens": 600, "temperature": 0.4}}
-    models = [m for m in [_secret("GEMINI_MODEL"), MODEL, "gemini-flash-latest", "gemini-2.0-flash"] if m]
+    models = [m for m in [_secret("GEMINI_MODEL"), MODEL, "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-2.0-flash"] if m]
     err = ""
     for model in dict.fromkeys(models):
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                          headers={"x-goog-api-key": key, "Content-Type": "application/json"}, json=body, timeout=40)
+        b = {**body, "generationConfig": dict(body["generationConfig"])}
+        if "2.5" in model:
+            b["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}   # skip slow "thinking", we only need a short answer
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": key, "Content-Type": "application/json"}, json=b, timeout=30)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            err = "Gemini is slow or busy right now. Please click again in a few seconds."
+            continue
         if r.status_code == 200:
             try:
                 parts = r.json()["candidates"][0]["content"]["parts"]
@@ -102,7 +109,7 @@ def ask(context, history):
         except Exception:
             msg = r.text[:200]
         err = f"Google said ({r.status_code}): {msg}"
-        if r.status_code not in (400, 404):
+        if r.status_code not in (400, 404, 500, 503):
             break                      # key or permission problem: other models will not help
     return err
 
