@@ -6,6 +6,14 @@ import streamlit as st
 from ai_model import Forecaster, evaluate
 
 st.set_page_config(page_title="Smart Branch Assistant", layout="wide")
+
+# The full BranchPulse frontend (cute faces, Mani the cat, AI early warning, confetti) lives in BranchPulse.html
+import streamlit.components.v1 as components
+from pathlib import Path
+view = st.sidebar.radio("View", ["BranchPulse (full app)", "Ask Mani (LLM)", "Classic dashboard"])
+if view.startswith("BranchPulse"):
+    components.html(Path(__file__).with_name("BranchPulse.html").read_text(encoding="utf-8"), height=1400, scrolling=True)
+    st.stop()
 DESKS = ["Cash", "Service", "Loan"]
 LIMIT = 10   # an hour is a bottleneck if average wait is above this many minutes
 
@@ -16,6 +24,10 @@ def load():
     return v, pd.read_csv("staff_roster.csv")
 
 visits, roster = load()
+if view.startswith("Ask"):
+    import ask_mani
+    ask_mani.render(visits, roster)
+    st.stop()
 
 def is_open(d):
     return not (d.weekday() == 6 or (d.weekday() == 5 and (d.day - 1) // 7 in (1, 3)))
@@ -199,6 +211,9 @@ st.caption("Mani AI is a small neural network trained on the past visit log. It 
 
 @st.cache_resource
 def trained_ai(name):
+    saved = Path(__file__).with_name("models") / f"{name}.json"      # model trained in Google Colab, if present
+    if saved.exists():
+        return Forecaster.load(saved)
     return Forecaster().fit(visits[visits.branch == name])
 
 @st.cache_data
@@ -242,7 +257,12 @@ if len(alerts_df):
     else:
         st.success(f"No {level_pick.split()[0].lower()} pressure days expected in the next {ahead} days.")
     st.write("**AI forecast, all coming days**")
-    st.bar_chart(alerts_df.set_index("Date")["Expected customers"])
+    import altair as alt
+    st.altair_chart(alt.Chart(alerts_df).mark_bar().encode(
+        x=alt.X("Date:N", sort=None, title=None),
+        y=alt.Y("Expected customers:Q", scale=alt.Scale(zero=True)),
+        color=alt.Color("Pressure:N", scale=alt.Scale(domain=["Low", "Medium", "High"], range=["#34d399", "#ffc247", "#ff6b7a"])),
+        tooltip=["Date", "Days ahead", "Expected customers", "Pressure", "Worst desk"]), width="stretch")
 
 # ---------- 8. Morning briefing ----------
 st.header("8. Morning briefing")
