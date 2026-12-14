@@ -1,14 +1,15 @@
 """Ask Mani (LLM): a chat assistant that answers questions about the branch using the forecast numbers.
 The numbers come from Mani AI (our neural network). The LLM only explains them in plain language.
-API key: put ANTHROPIC_API_KEY in Streamlit secrets (never in GitHub)."""
+Uses Google Gemini (free tier). API key: put GEMINI_API_KEY in Streamlit secrets (never in GitHub)."""
 import os
 from datetime import date, timedelta
 from pathlib import Path
 import pandas as pd
+import requests
 import streamlit as st
 from ai_model import Forecaster
 
-MODEL = "claude-haiku-5-5"
+MODEL = "gemini-2.5-flash"      # can be changed with a GEMINI_MODEL secret
 DESKS = ["Cash", "Service", "Loan"]
 
 SYSTEM = ("You are Mani, a friendly assistant for a bank branch manager. Answer ONLY from the BRANCH DATA below. "
@@ -60,23 +61,37 @@ def build_context(visits, roster, feedback, branch, days=14):
     return "\n".join(lines)
 
 
-def _key():
+def _secret(name):
     try:
-        if "ANTHROPIC_API_KEY" in st.secrets:
-            return st.secrets["ANTHROPIC_API_KEY"]
+        if name in st.secrets:
+            return st.secrets[name]
     except Exception:
         pass
-    return os.environ.get("ANTHROPIC_API_KEY")
+    return os.environ.get(name)
+
+
+def _key():
+    return _secret("GEMINI_API_KEY")
 
 
 def ask(context, history):
     key = _key()
     if not key:
         return None
-    import anthropic
-    client = anthropic.Anthropic(api_key=key)
-    r = client.messages.create(model=MODEL, max_tokens=500, system=SYSTEM + "\n\nBRANCH DATA:\n" + context, messages=history)
-    return "".join(b.text for b in r.content if b.type == "text")
+    msgs = [m for m in history]
+    while msgs and msgs[0]["role"] != "user":      # Gemini wants the chat to start with the user
+        msgs.pop(0)
+    body = {"system_instruction": {"parts": [{"text": SYSTEM + "\n\nBRANCH DATA:\n" + context}]},
+            "contents": [{"role": "user" if m["role"] == "user" else "model", "parts": [{"text": m["content"]}]} for m in msgs],
+            "generationConfig": {"maxOutputTokens": 600, "temperature": 0.4}}
+    model = _secret("GEMINI_MODEL") or MODEL
+    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                      headers={"x-goog-api-key": key, "Content-Type": "application/json"}, json=body, timeout=40)
+    if r.status_code == 429:
+        return "Mani is resting: the free Gemini limit was reached. Please try again in a minute."
+    r.raise_for_status()
+    parts = r.json()["candidates"][0]["content"]["parts"]
+    return "".join(p.get("text", "") for p in parts)
 
 
 def render(visits, roster):
@@ -86,7 +101,7 @@ def render(visits, roster):
     branch = st.selectbox("Branch", sorted(visits.branch.unique()))
     context = build_context(visits, roster, feedback, branch)
     if not _key():
-        st.info("LLM is not connected yet. Add ANTHROPIC_API_KEY in Streamlit secrets (see README). Below is the data the LLM would read.")
+        st.info("LLM is not connected yet. Add GEMINI_API_KEY in Streamlit secrets (see README). Below is the data the LLM would read.")
     with st.expander("Data given to the LLM"):
         st.text(context)
 
@@ -106,7 +121,7 @@ def render(visits, roster):
         try:
             with st.spinner("Mani is thinking..."):
                 a = ask(context, chat[-8:])
-            a = a or "LLM key not set, so I can't chat yet. Add ANTHROPIC_API_KEY in Streamlit secrets."
+            a = a or "LLM key not set, so I can't chat yet. Add GEMINI_API_KEY in Streamlit secrets."
         except Exception as e:
             a = f"Sorry, the LLM call failed ({type(e).__name__}). Check the API key and try again."
         chat.append({"role": "assistant", "content": a})

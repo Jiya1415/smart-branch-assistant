@@ -54,8 +54,9 @@ git push -u origin main
 3. You get a public link to share with the judges.
 
 ## Ask Mani (LLM)
-Sidebar -> "Ask Mani (LLM)". A language model (Claude) answers manager questions and writes the morning briefing.
+Sidebar -> "Ask Mani (LLM)". Google Gemini (free tier) answers manager questions and writes the morning briefing.
 - The numbers come from Mani AI (our neural network). The LLM only explains them in plain words and is told to answer only from that data.
-- Key: never put it in GitHub. On Streamlit Cloud: app -> Settings -> Secrets, add:
-  ANTHROPIC_API_KEY = "your-key"
-- On your computer: create a file `.streamlit/secrets.toml` with the same line (it is git-ignored).
+- Free key: https://aistudio.google.com/apikey -> Create API key.
+- Never put the key in GitHub. On Streamlit Cloud: app -> Settings -> Secrets, add:
+  GEMINI_API_KEY = "your-key"
+- On your computer: create `.streamlit/secrets.toml` with the same line (it is git-ignored).
