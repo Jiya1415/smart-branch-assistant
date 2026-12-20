@@ -192,6 +192,10 @@ def render(visits, roster):
         else:
             default = branch_agent.DEFAULT_MODEL
             model = c_c.selectbox("Local model", local, index=local.index(default) if default in local else 0)
+            if branch_agent.IS_CLOUD:
+                typed = c_c.text_input("Or type a model name", "", placeholder="e.g. gpt-oss:20b").strip()
+                model = typed or model
+                c_c.caption(f"Using model: {model}")
         tools = branch_agent.BranchTools(visits, roster, feedback, branch)
         with st.expander("What can Mani look up? (agent tools)"):
             st.markdown("- **get_forecast**: Mani AI forecast, rush days, busiest hour and desk\n"
