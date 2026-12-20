@@ -35,6 +35,8 @@ LIMIT = 10                      # minutes: an hour is a bottleneck above this av
 HERE = Path(__file__).parent
 
 _MODELS = {}                    # trained Mani AI per branch (small, trains in about a second)
+_INFO = {}                      # (branch, date) -> forecast + simulated pressure
+_SCAN = {}                      # branch -> alert-scan text
 
 
 # ----------------------------------------------------------------------------- small helpers
@@ -139,6 +141,57 @@ class BranchTools:
         return (f"Data covers {self.visits.date.min()} to {last}. 'Today' for planning is {last + timedelta(days=1):%A %d %B %Y}. "
                 f"Branches: {', '.join(self.branches)}. Selected branch: {self.branch}.")
 
+    # -- shared: forecast + queue simulation for one day (cached)
+    def _open_days(self, b, n, span=90):
+        last, out, i = self._last(b), [], 0
+        while len(out) < n and i < span:
+            i += 1
+            d = last + timedelta(days=i)
+            if is_open(d):
+                out.append(d)
+        return out
+
+    def _day_info(self, b, d):
+        if (b, d) in _INFO:
+            return _INFO[(b, d)]
+        h, staff, typical = self.visits[self.visits.branch == b], self._staff(b), self._typical(b)
+        v = mani_model(b, self.visits).vector(d)
+        ph = int(v.groupby("hour").sum().idxmax())
+        per = {k: v[(ph, k)] / max(1, staff.get(k, 1)) for k in DESKS if (ph, k) in v.index}
+        wd = max(per, key=per.get)
+        res = simulate(v, staff, h, runs=6)
+        total, late = float(v.sum()), late_per_day(res)
+        share = late / total if total else 0
+        waits = res.groupby(["desk", "hour"]).wait.mean()
+        (wdesk, whour), wmax = waits.idxmax(), float(waits.max())
+        info = {"total": total, "typical": typical, "pct": total / typical - 1, "peak": ph, "busy_desk": wd,
+                "load": per[wd], "late": late, "pressure": "High" if share > .15 else "Medium" if share > .05 else "Low",
+                "worst": f"{wdesk} desk around {whour}:00 (~{wmax:.0f} min wait)"}
+        _INFO[(b, d)] = info
+        return info
+
+    def alert_scan(self, b=None, span=30):
+        """All Medium/High pressure days in the next ~30 days (same rules as the app's AI early warning)."""
+        b = b or self.branch
+        if b in _SCAN:
+            return _SCAN[b]
+        hi, med = [], []
+        last = self._last(b)
+        for i in range(1, span + 1):
+            d = last + timedelta(days=i)
+            if not is_open(d):
+                continue
+            x = self._day_info(b, d)
+            if x["pressure"] != "Low":
+                item = (f"{d:%a %Y-%m-%d} ({x['total']:.0f} customers, {x['pct']:+.0%} vs typical, "
+                        f"about {x['late']:.0f} wait over {LIMIT} min, worst: {x['worst']})")
+                (hi if x["pressure"] == "High" else med).append(item)
+        text = (f"ALERT SCAN for {b}, next {span} days (Mani AI forecast + queue simulation with planned staff): "
+                f"High pressure days: {'; '.join(hi) or 'none'}. Medium pressure days: {'; '.join(med) or 'none'}. "
+                f"All other days are Low pressure and need no extra staff.")
+        _SCAN[b] = text
+        return text
+
     # -- tool 1
     def get_forecast(self, days=7, branch=None):
         b = self._branch(branch)
@@ -148,27 +201,16 @@ class BranchTools:
             days = max(1, min(int(days), 21))
         except (TypeError, ValueError):
             days = 7
-        h = self.visits[self.visits.branch == b]
-        model, last, typical, staff = mani_model(b, self.visits), self._last(b), self._typical(b), self._staff(b)
-        lines = [f"Mani AI forecast for {b} (typical day = {typical:.0f} customers; planned staff {staff}; "
-                 f"rush = more than 25% above typical):"]
-        i, shown = 0, 0
-        while shown < days and i < 90:
-            i += 1
-            d = last + timedelta(days=i)
-            if not is_open(d):
-                continue
-            v = model.vector(d)
-            hourly = v.groupby("hour").sum()
-            ph = int(hourly.idxmax())
-            per = {k: v[(ph, k)] / max(1, staff.get(k, 1)) for k in DESKS if (ph, k) in v.index}
-            wd = max(per, key=per.get)
-            total = float(v.sum())
-            flag = "RUSH" if total > typical * 1.25 else "normal"
-            lines.append(f"- {d:%a %Y-%m-%d}: {total:.0f} customers ({total / typical - 1:+.0%} vs typical, {flag}), "
-                         f"busiest hour {ph}:00, {wd} desk busiest ({per[wd]:.1f} customers per staff member)"
+        staff, typical = self._staff(b), self._typical(b)
+        lines = [f"Mani AI forecast for {b} (typical day = {typical:.0f} customers; planned staff {staff}). "
+                 f"Pressure: High/Medium/Low = share of customers waiting over {LIMIT} min. Only Medium/High days need action."]
+        for d in self._open_days(b, days):
+            x = self._day_info(b, d)
+            extra = f", worst: {x['worst']}" if x["pressure"] != "Low" else ""
+            lines.append(f"- {d:%a %Y-%m-%d}: {x['total']:.0f} customers ({x['pct']:+.0%} vs typical), pressure {x['pressure']}, "
+                         f"busiest hour {x['peak']}:00, {x['busy_desk']} desk busiest{extra}"
                          f"{', salary week' if d.day <= 5 else ''}")
-            shown += 1
+        lines.append(self.alert_scan(b))
         return "\n".join(lines)
 
     # -- tool 2
@@ -180,15 +222,13 @@ class BranchTools:
             return f"The bank is closed on {d:%A %Y-%m-%d} (Sundays and the 2nd and 4th Saturday)."
         rows = []
         for b in self.branches:
-            v = mani_model(b, self.visits).vector(d)
-            total, typical, staff = float(v.sum()), self._typical(b), self._staff(b)
-            ph = int(v.groupby("hour").sum().idxmax())
-            per = {k: v[(ph, k)] / max(1, staff.get(k, 1)) for k in DESKS if (ph, k) in v.index}
-            rows.append((total / typical, b, f"- {b}: {total:.0f} customers ({total / typical - 1:+.0%} vs typical), "
-                                              f"busiest hour {ph}:00, max load {max(per.values()):.1f} customers per staff member"))
+            x = self._day_info(b, d)
+            rows.append(((x["late"] / max(x["total"], 1)), b,
+                         f"- {b}: {x['total']:.0f} customers ({x['pct']:+.0%} vs typical), pressure {x['pressure']} "
+                         f"(about {x['late']:.0f} wait over {LIMIT} min), busiest hour {x['peak']}:00"))
         rows.sort()
         return "\n".join([f"Mani AI forecast for every branch on {d:%a %Y-%m-%d} (calmest first):"] + [r[2] for r in rows] +
-                         [f"Calmest branch compared with its own normal day: {rows[0][1]}. Busiest: {rows[-1][1]}."])
+                         [f"Calmest branch: {rows[0][1]}. Most pressure: {rows[-1][1]}."])
 
     # -- tool 3
     def get_staffing(self, branch=None):
@@ -284,8 +324,8 @@ def _schema(name, desc, props=None, required=None):
 _S = {"type": "string"}
 _BR = {"type": "string", "description": "Optional branch name. Leave empty for the selected branch."}
 SCHEMAS = [
-    _schema("get_forecast", "Mani AI forecast for the coming open days of a branch: customers per day, rush flag, "
-            "busiest hour and busiest desk. Use for questions about coming days, rush days or extra staff.",
+    _schema("get_forecast", "Mani AI forecast for the coming open days of a branch: customers per day, pressure level (Low/Medium/High), "
+            "busiest hour and desk, PLUS an alert scan of the next 30 days. Use for questions about coming days, rush days or extra staff.",
             {"days": {"type": "integer", "description": "How many coming open days (1-21), default 7"}, "branch": _BR}),
     _schema("compare_branches", "Forecast for ALL branches on one date: which branch is busiest or calmest.",
             {"date_text": {"type": "string", "description": "Date as YYYY-MM-DD"}}, ["date_text"]),
@@ -302,16 +342,22 @@ SCHEMAS = [
 
 
 def system_prompt(tools):
-    return ("You are Mani, a friendly assistant for a bank branch manager. You run locally with tools.\n"
-            + tools.context_line() + "\n"
+    return ("You are Mani, a friendly assistant for a bank branch manager. You run locally and can call tools.\n"
+            + tools.context_line() + "\n\n"
+            "KEY FACTS FROM THE DATA (already checked, you may use them directly):\n"
+            + tools.alert_scan() + "\n" + tools.get_history_stats() + "\n\n"
             "Rules:\n"
-            "- ALWAYS call a tool to get data before answering. Never guess or invent numbers, dates or branch facts.\n"
-            "- Customer forecasts come from Mani AI, a neural network trained on past visits. You only explain the results in plain words.\n"
-            "- Use get_forecast for coming days, compare_branches to compare branches, get_history_stats to explain why, "
-            "get_feedback for complaints, recommend_action for what to do on a busy day.\n"
-            "- Dates for tools must be YYYY-MM-DD. If a tool says it has no answer, say so.\n"
-            "- Suggest actions (move staff, offer appointment slots, push digital work to app/kiosk) but a human manager decides.\n"
-            "- Keep answers short, plain and practical. All data is synthetic demo data.")
+            "- Use tools to get any other number, date or branch fact. Never guess or invent numbers, dates or reasons.\n"
+            "- A day needs extra staff or appointment slots ONLY if its pressure is Medium or High. Low pressure days need nothing, "
+            "even if they are a bit above a typical day. If a window has no Medium/High day, say so plainly.\n"
+            "- Explain WHY only with reasons found in the data: salary week (1st-5th of the month), Mondays, staff on leave, "
+            "the busiest desk and hour. Never invent other reasons.\n"
+            "- Tools: get_forecast (coming days + 30-day alert scan), compare_branches, get_history_stats, get_feedback, "
+            "get_staffing, recommend_action (best fix for one date).\n"
+            "- Dates for tools must be YYYY-MM-DD.\n"
+            "- Customer forecasts come from Mani AI, a neural network trained on past visits. You only explain them.\n"
+            "- Suggest actions (move staff, offer appointment slots, push digital work to app/kiosk); a human manager decides.\n"
+            "- Answer in 3 to 6 short lines or bullets, plain words. All data is synthetic demo data.")
 
 
 # ----------------------------------------------------------------------------- Ollama + agent loop
