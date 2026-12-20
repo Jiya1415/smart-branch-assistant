@@ -233,6 +233,19 @@ def render(visits, roster):
             chat.pop()
             return
         a, steps, err = _local_answer(tools, chat, model)
+        if err and a.startswith("⚠️") and _key():
+            # Ollama could not answer (no usage left, server off, ...): answer with Gemini instead so the demo never breaks.
+            try:
+                with st.spinner("Ollama is not available right now, so Gemini is answering..."):
+                    ok = [m for m in chat if m["role"] in ("user", "assistant") and not m.get("error")]
+                    g = ask(build_context(visits, roster, feedback, branch), ok[-8:])
+                if g:
+                    a = "_(Ollama is unavailable, so Gemini answered.)_\n\n" + g
+                    err = None
+                    steps = []
+                    st.chat_message("assistant").write(a)
+            except Exception:
+                pass
         chat.append({"role": "assistant", "content": a, "tools": steps, **({"error": True} if err else {})})
         return
 
