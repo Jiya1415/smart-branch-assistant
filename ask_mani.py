@@ -1,6 +1,9 @@
-"""Ask Mani (LLM): a chat assistant that answers questions about the branch using the forecast numbers.
+"""Ask Mani: a chat assistant that answers questions about the branch using the forecast numbers.
 The numbers come from Mani AI (our neural network). The LLM only explains them in plain language.
-Uses Google Gemini (free tier). API key: put GEMINI_API_KEY in Streamlit secrets (never in GitHub)."""
+
+Two engines:
+  1. Local agent (default): Ollama runs the LLM on this computer and calls tools (branch_agent.py). No API key.
+  2. Gemini API (optional): Google Gemini free tier. Put GEMINI_API_KEY in Streamlit secrets (never in GitHub)."""
 import os
 import re
 from datetime import date, timedelta
@@ -9,6 +12,7 @@ import pandas as pd
 import requests
 import streamlit as st
 from ai_model import Forecaster
+import branch_agent
 
 MODEL = "gemini-2.5-flash"      # last-resort default; the app normally finds the newest Flash model itself
 DESKS = ["Cash", "Service", "Loan"]
@@ -133,35 +137,106 @@ def ask(context, history):
     return err
 
 
+@st.cache_data(ttl=10, show_spinner=False)
+def _local_models():
+    return branch_agent.ollama_models()          # None if Ollama is not running
+
+
+def _step_label(ev):
+    args = ", ".join(f"{k}={v}" for k, v in ev["args"].items())
+    return f"{ev['name']}({args})"
+
+
+def _local_answer(tools, chat, model):
+    """Run the local agent and stream it into the chat. Returns (answer, tool_steps, error_or_None)."""
+    with st.chat_message("assistant"):
+        steps_box = st.container()
+        out = st.empty()
+        out.markdown("_Mani is thinking... (the first answer is slower while the model loads)_")
+        text, steps, err = "", [], None
+        for ev in branch_agent.run_agent(tools, chat, model):
+            if ev["type"] == "tool":
+                steps.append(_step_label(ev))
+                steps_box.caption("🔧 Checking: " + steps[-1])
+            elif ev["type"] == "token":
+                text += ev["text"]
+                out.markdown(text + " ▌")
+            elif ev["type"] == "error":
+                err = ev["message"]
+        if text.strip():
+            out.markdown(text)
+        else:
+            text = "⚠️ " + (err or "Mani had no answer for that. Try rephrasing.")
+            out.markdown(text)
+    return text, steps, err
+
+
 def render(visits, roster):
     st.title("🐱 Ask Mani")
-    st.caption("Chat with an LLM that explains Mani AI's forecast. Numbers come from our neural network; the LLM puts them in plain words. Demo data only.")
+    st.caption("Chat with an AI agent that looks up Mani AI's forecast and the branch data. Numbers come from our neural network; the LLM puts them in plain words. Demo data only.")
     feedback = pd.read_csv(Path(__file__).with_name("feedback.csv"))
-    branch = st.selectbox("Branch", sorted(visits.branch.unique()))
-    context = build_context(visits, roster, feedback, branch)
-    if not _key():
-        st.info("LLM is not connected yet. Add GEMINI_API_KEY in Streamlit secrets (see README). Below is the data the LLM would read.")
-    with st.expander("Data given to the LLM"):
-        st.text(context)
+    c_a, c_b, c_c = st.columns([2, 2, 2])
+    branch = c_a.selectbox("Branch", sorted(visits.branch.unique()))
+    local = _local_models()
+    default_engine = 1 if (local is None and _key()) else 0
+    engine = c_b.radio("AI engine", ["Local agent (Ollama)", "Gemini API"], index=default_engine, horizontal=True)
+    use_local = engine.startswith("Local")
 
-    chat = st.session_state.setdefault(f"chat-{branch}", [])
-    c1, c2 = st.columns(2)
+    model = None
+    if use_local:
+        if local is None:
+            st.error("Ollama is not running. Open the Ollama app (llama icon in the system tray), then click Rerun. "
+                     "First time? Install it from ollama.com and run:  ollama pull qwen2.5:7b")
+        elif not local:
+            st.warning("Ollama is running but has no models. Run:  ollama pull qwen2.5:7b")
+        else:
+            default = branch_agent.DEFAULT_MODEL
+            model = c_c.selectbox("Local model", local, index=local.index(default) if default in local else 0)
+        tools = branch_agent.BranchTools(visits, roster, feedback, branch)
+        with st.expander("What can Mani look up? (agent tools)"):
+            st.markdown("- **get_forecast**: Mani AI forecast, rush days, busiest hour and desk\n"
+                        "- **compare_branches**: which branch is busiest or calmest on a date\n"
+                        "- **get_history_stats**: past patterns (weekday, salary week, waits)\n"
+                        "- **get_staffing** and **get_feedback**: roster gaps and customer comments\n"
+                        "- **recommend_action**: runs the queue simulation and suggests the best fix")
+    else:
+        context = build_context(visits, roster, feedback, branch)
+        if not _key():
+            st.info("LLM is not connected yet. Add GEMINI_API_KEY in Streamlit secrets (see README). Below is the data the LLM would read.")
+        with st.expander("Data given to the LLM"):
+            st.text(context)
+
+    chat = st.session_state.setdefault(f"chat-{'local' if use_local else 'gemini'}-{branch}", [])
+    b1, b2 = st.columns(2)
     quick = None
-    if c1.button("📝 Write today's morning briefing"):
+    if b1.button("📝 Write today's morning briefing"):
         quick = "Write a short morning briefing for the branch manager: the next rush day, why, and the best action."
-    if c2.button("⚠️ Which days need extra staff?"):
+    if b2.button("⚠️ Which days need extra staff?"):
         quick = "Which coming days need extra staff or appointment slots, and why?"
     for m in chat:
-        st.chat_message(m["role"]).write(m["content"])
+        with st.chat_message(m["role"]):
+            for step in m.get("tools", []):
+                st.caption("🔧 Checked: " + step)
+            st.markdown(m["content"])
     q = st.chat_input("Ask Mani, e.g. Why is the first week of the month busy?") or quick
-    if q:
-        chat.append({"role": "user", "content": q})
-        st.chat_message("user").write(q)
-        try:
-            with st.spinner("Mani is thinking..."):
-                a = ask(context, chat[-8:])
-            a = a or "LLM key not set, so I can't chat yet. Add GEMINI_API_KEY in Streamlit secrets."
-        except Exception as e:
-            a = f"Sorry, the LLM call failed ({type(e).__name__}). Check the API key and try again."
-        chat.append({"role": "assistant", "content": a})
-        st.chat_message("assistant").write(a)
+    if not q:
+        return
+    chat.append({"role": "user", "content": q})
+    st.chat_message("user").write(q)
+
+    if use_local:
+        if model is None:
+            chat.pop()
+            return
+        a, steps, err = _local_answer(tools, chat, model)
+        chat.append({"role": "assistant", "content": a, "tools": steps, **({"error": True} if err else {})})
+        return
+
+    try:
+        with st.spinner("Mani is thinking..."):
+            a = ask(context, chat[-8:])
+        a = a or "LLM key not set, so I can't chat yet. Add GEMINI_API_KEY in Streamlit secrets."
+    except Exception as e:
+        a = f"Sorry, the LLM call failed ({type(e).__name__}). Check the API key and try again."
+    chat.append({"role": "assistant", "content": a})
+    st.chat_message("assistant").write(a)
