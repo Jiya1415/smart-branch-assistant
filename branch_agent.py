@@ -25,6 +25,11 @@ from ai_model import Forecaster
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+# Ollama Cloud (hosted by Ollama, works even when your laptop is off):
+#   OLLAMA_URL = "https://ollama.com"   and   OLLAMA_API_KEY = "your key"   (put both in Streamlit Secrets)
+OLLAMA_API_KEY = os.environ.get("OLLAMA_API_KEY", "")
+HEADERS = {"Authorization": f"Bearer {OLLAMA_API_KEY}"} if OLLAMA_API_KEY else {}
+IS_CLOUD = "ollama.com" in OLLAMA_URL
 NUM_CTX = 4096
 # 0 = run on the CPU only (safe for small laptop GPUs like the NVIDIA MX450, which fail with "CUDA error").
 # If you have a strong GPU, set the environment variable OLLAMA_NUM_GPU=99 to use it.
@@ -364,7 +369,7 @@ def system_prompt(tools):
 def ollama_models():
     """List of installed model names, or None if Ollama is not reachable."""
     try:
-        r = requests.get(f"{OLLAMA_URL}/api/tags", timeout=3)
+        r = requests.get(f"{OLLAMA_URL}/api/tags", headers=HEADERS, timeout=8)
         r.raise_for_status()
         return [m["name"] for m in r.json().get("models", []) if "embed" not in m["name"]]
     except Exception:
@@ -390,10 +395,10 @@ def run_agent(tools, history, model=DEFAULT_MODEL):
 
     for _ in range(MAX_STEPS):
         payload = {"model": model, "messages": messages, "tools": SCHEMAS, "stream": True,
-                   "options": {"num_ctx": NUM_CTX, "num_gpu": NUM_GPU, "temperature": 0.3}}
+                   "options": {"num_ctx": NUM_CTX, "temperature": 0.3, **({} if IS_CLOUD else {"num_gpu": NUM_GPU})}}
         content, calls = "", []
         try:
-            with requests.post(f"{OLLAMA_URL}/api/chat", json=payload, stream=True, timeout=(5, 900)) as r:
+            with requests.post(f"{OLLAMA_URL}/api/chat", json=payload, headers=HEADERS, stream=True, timeout=(10, 900)) as r:
                 if r.status_code != 200:
                     try:
                         msg = r.json().get("error", r.text[:200])
